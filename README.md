@@ -5,7 +5,7 @@ A local testbench for evaluating open-weights models, orchestration pipelines, a
 
 | Project | What it does |
 |---|---|
-| [`urdu_translate/`](urdu_translate/) | Translate large multi-page Urdu PDFs to English Markdown (Surya OCR + NLLB-200, Apple Silicon `mps`) |
+| [`urdu_translate/`](urdu_translate/) | Translate large multi-page Urdu PDFs to English Markdown, two independent pipelines: local (Surya OCR + NLLB-200, Apple Silicon `mps`) and cloud (Gemini Batch API, `gemini_urdu_batch.py`) |
 
 ---
 
@@ -65,6 +65,34 @@ Try a single file with `--first-page 1 --last-page 3` first.
 | `--save-ocr` | off | Cache OCR as `<pdf name>.ocr.json`; reused on re-run (OCR is the slow step) |
 
 The script sets `TORCH_DEVICE=mps` and `PYTORCH_ENABLE_MPS_FALLBACK=1` before importing Surya, and places NLLB on `mps`; it falls back to CPU with a warning if MPS is unavailable.
+
+### Gemini pipeline (cloud alternative: `gemini_urdu_batch.py`)
+A separate script, so the local pipeline above stays untouched as a fallback. It sends each page *image* to a Gemini model, which returns the Urdu transcription **and** the English translation in one call (JSON, block by block: heading / paragraph / verse / footnote / running head...). Use it for pages the local OCR struggles with, notably calligraphic **Nastaliq** lithographs; typeset **Naskh** pages are the easy case.
+
+Setup (paid-tier key from Google AI Studio; never commit or paste it):
+```bash
+pip install -r requirements-gemini.txt        # same venv as requirements.txt is fine
+export GEMINI_API_KEY=...
+```
+Workflow (the Batch API is asynchronous, billed at 50% of the standard price, target turnaround 24 h, jobs expire after 48 h):
+```bash
+# 1. compare models on a few hard pages first (synchronous, standard price, a few cents)
+python gemini_urdu_batch.py pilot book.pdf --pages 3,60 --nastaliq-pages 41-76 \
+       --models gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon
+# 2. see the plan, then submit (one batch job per style/model)
+python gemini_urdu_batch.py submit book.pdf --nastaliq-pages 41-76 --dry-run
+python gemini_urdu_batch.py submit book.pdf --nastaliq-pages 41-76
+# 3. later
+python gemini_urdu_batch.py status book.pdf --wait
+python gemini_urdu_batch.py collect book.pdf --to-pdf
+# 4. re-run weak/failed pages on a stronger model, then collect again
+python gemini_urdu_batch.py retry book.pdf && python gemini_urdu_batch.py collect book.pdf
+```
+Defaults: Naskh pages `gemini-3.8-flash` (thinking `low`, resolution `high`); Nastaliq pages `gemini-4-neon` (thinking `high`, resolution `ultra_high`); retries `gemini-4-carbon`. Change with `--naskh-model/--nastaliq-model`, `--*-thinking`, `--*-resolution`. Thinking tokens are billed as output; unsupported thinking levels (e.g. `minimal` on `gemini-3.8-flash`) are rejected before anything is submitted. Pages are PDF page numbers; `--nastaliq-pages 41-76,80` marks style (unlisted pages are Naskh).
+
+Outputs next to the PDF (or in `--output-dir`): `<name>.en.md` (same `## Page N of ...` / `---` layout as the local pipeline), `<name>.ocr.json` (Urdu text per page, same shape as the local cache, so `word_stats.py` works on it), `<name>.review.csv` (per page: model, self-rated confidence 1-5, style the model saw, finish reason, token counts, `needs_review`), and a `<name>.gemini/` work folder holding job ids and raw results (a job is never lost, and `submit` refuses to create paid jobs twice unless `--force`). A `gemini_urdu-<timestamp>.log` is written for troubleshooting.
+
+Notes: paid-tier data is not used to improve Google's products (per Google's pricing page). The model's transcription is a machine reading, not ground truth: check `review.csv` and spot-check pages. Prices and model names were read from Google's docs on 2026-12-04 and change; check <https://ai.google.dev/gemini-api/docs/pricing> before a large run. Tests use a fake client (no key, no network); the script has not been run against the real API by its author.
 
 ### Word frequencies & concordance
 `word_stats.py` counts words in the Urdu OCR text (`*.ocr.json`, written by `--save-ocr`), standard library only, runs in seconds:

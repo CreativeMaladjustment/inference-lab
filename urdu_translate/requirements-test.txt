@@ -8,3 +8,4 @@ langchain-text-splitters>=0.3,<0.4
 tqdm>=4.66
 markdown>=3.7,<4
 weasyprint>=66,<71          # needs libpango (apt: libpango-1.0-0 libpangoft2-1.0-0)
+google-genai>=3.7,<4        # gemini_urdu_batch.py tests (fake client; no API key needed)

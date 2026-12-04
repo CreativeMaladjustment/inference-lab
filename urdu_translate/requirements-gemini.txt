@@ -1,0 +1,10 @@
+# For gemini_urdu_batch.py only. No torch / Surya / NLLB needed, so this can also be installed
+# on its own in a fresh venv (Python 3.11+). It also coexists with requirements.txt, so you can
+# install both into the same .venv:  pip install -r requirements.txt -r requirements-gemini.txt
+# System dependency: poppler (brew install poppler); pango only for `collect --to-pdf`.
+google-genai>=3.7,<4
+pdf2image==1.17.0
+Pillow>=10.2,<11          # <11 keeps it compatible with surya-ocr's pin
+pypdfium2>=4.30           # optional second page counter (a PDF once under-counted in poppler)
+markdown>=3.7,<4          # --to-pdf
+weasyprint>=66,<71        # --to-pdf (brew install pango)
