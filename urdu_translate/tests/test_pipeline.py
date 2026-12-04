@@ -338,3 +338,35 @@ def test_to_pdf_flag_writes_pdf_next_to_md(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["prog", str(pdf), "--to-pdf", "--log-file", str(tmp_path / "l.log")])
     t.main()
     assert calls == [("in.en.md", "in.en.pdf")]
+
+
+def test_ocr_cache_rejected_when_stale(tmp_path):
+    import json
+    import translate_urdu_pdf as m
+    pdf = tmp_path / "b.pdf"
+    pdf.write_bytes(b"x" * 10)
+    cache = tmp_path / "b.ocr.json"
+    cache.write_text(json.dumps([{"page": 1}, {"page": 2}]))
+    assert m.load_ocr_cache(cache, pdf, 1, 2) is not None          # legacy cache, count matches
+    assert m.load_ocr_cache(cache, pdf, 1, 76) is None              # wrong page count
+    m.ocr_meta_path(cache).write_text(json.dumps({"pdf_size": 10, "first_page": 1}))
+    assert m.load_ocr_cache(cache, pdf, 1, 2) is not None
+    assert m.load_ocr_cache(cache, pdf, 5, 2) is None               # different first page
+    pdf.write_bytes(b"x" * 11)
+    assert m.load_ocr_cache(cache, pdf, 1, 2) is None               # PDF changed
+
+
+def test_lazy_pages_render_only_requested_slice(monkeypatch, tmp_path):
+    import translate_urdu_pdf as m
+    calls = []
+    monkeypatch.setattr(m, "render_pages", lambda p, a, b, d: calls.append((a, b)) or [None] * (b - a + 1))
+    lp = m.LazyPages(tmp_path / "x.pdf", 200, 3, 12)
+    assert len(lp) == 10 and lp[0:4] == [None] * 4 and lp[8:10] == [None] * 2
+    assert calls == [(3, 6), (11, 12)]
+
+
+def test_render_pages_falls_back_to_pdfium(monkeypatch, tmp_path):
+    import translate_urdu_pdf as m
+    monkeypatch.setattr(m, "convert_from_path", lambda *a, **k: [])
+    monkeypatch.setattr(m, "_render_pdfium", lambda p, a, b, d: ["img"] * (b - a + 1))
+    assert m.render_pages(tmp_path / "x.pdf", 1, 3, 100) == ["img"] * 3

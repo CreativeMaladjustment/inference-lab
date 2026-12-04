@@ -16,7 +16,9 @@ Workflow (the Batch API is asynchronous: jobs usually finish within 24 h, expire
   python gemini_urdu_batch.py collect book.pdf
 
 Everything for one PDF lives in <output dir>/<pdf name>.gemini/ ; outputs are written beside it:
-<name>.ocr.json, <name>.en.md, <name>.review.csv (and <name>.en.pdf with --to-pdf).
+<name>.gemini.ocr.json, <name>.gemini.en.md, <name>.gemini.review.csv (and <name>.gemini.en.pdf
+with --to-pdf). The ".gemini" part keeps them from overwriting the local pipeline's
+<name>.ocr.json / <name>.en.md.
 A log file gemini_urdu-<timestamp>.log is written to the output dir for troubleshooting.
 """
 from __future__ import annotations
@@ -205,10 +207,31 @@ def pdf_page_count(pdf: Path) -> int:
     return n
 
 
+def render_pdfium(pdf: Path, page: int, dpi: int):
+    """Render one page with pdfium (used when poppler cannot supply the page)."""
+    try:
+        import pypdfium2
+    except ImportError as exc:
+        raise RuntimeError(f"Poppler could not render page {page} of {pdf.name} and pypdfium2 is not "
+                           "installed for the fallback (pip install pypdfium2).") from exc
+    doc = pypdfium2.PdfDocument(str(pdf))
+    try:
+        if page > len(doc):
+            raise RuntimeError(f"{pdf.name} has no page {page} (pdfium sees {len(doc)} pages)")
+        return doc[page - 1].render(scale=dpi / 72).to_pil()
+    finally:
+        doc.close()
+
+
 def render_page(pdf: Path, page: int, dpi: int, fmt: str, quality: int) -> tuple[bytes, str]:
     from pdf2image import convert_from_path
 
-    img = convert_from_path(str(pdf), dpi=dpi, first_page=page, last_page=page)[0]
+    imgs = convert_from_path(str(pdf), dpi=dpi, first_page=page, last_page=page)
+    if imgs:
+        img = imgs[0]
+    else:  # poppler's page tree has fewer pages than pdfium's (see pdf_page_count)
+        log.warning("poppler returned no image for page %d; rendering it with pdfium", page)
+        img = render_pdfium(pdf, page, dpi)
     buf = io.BytesIO()
     if fmt == "png":
         img.convert("RGB").save(buf, "PNG", optimize=True)
@@ -325,8 +348,11 @@ def submit_group(client, pdf: Path, work: Path, state: dict, pages: list[int], s
     from google.genai import types
 
     render = render or render_page
-    for n, chunk_start in enumerate(range(0, len(pages), args.max_pages_per_job), start=1):
-        chunk = pages[chunk_start:chunk_start + args.max_pages_per_job]
+    step = args.max_pages_per_job
+    already = sum(1 for j in state["jobs"] if j["style"] == style and j["attempt"] == attempt)
+    for i, start in enumerate(range(0, len(pages), step)):
+        n = already + i + 1          # unique per style+attempt, also when a submit is resumed
+        chunk = pages[start:start + step]
         tag = f"{style}-a{attempt}-{n}"
         jsonl = work / f"requests-{tag}.jsonl"
         with open(jsonl, "w", encoding="utf-8") as f:
@@ -356,18 +382,32 @@ def submit_group(client, pdf: Path, work: Path, state: dict, pages: list[int], s
 
 def cmd_submit(args, client_factory=make_client) -> None:
     client = None
+    created = skipped = 0
     for pdf in find_pdfs(args.inputs):
         work = workdir_for(pdf, args.output_dir)
-        if (work / "state.json").exists() and not args.force:
-            log.error("%s already has submitted jobs in %s. Use `status`/`collect`/`retry`, or "
-                      "--force to submit again (creates NEW paid jobs).", pdf.name, work.name)
-            continue
+        state = load_json(work / "state.json", None)
+        has_jobs = bool(state and state.get("jobs"))   # an empty state (failed first attempt) is not "submitted"
         total = pdf_page_count(pdf)
         log.info("=== %s: PDF has %d pages", pdf.name, total)
         smap = style_map(total, args)
         selected = [p for p in range(args.first_page or 1, (args.last_page or total) + 1)
                     if p in smap]
         groups = {s: [p for p in selected if smap[p] == s] for s in ("naskh", "nastaliq")}
+        attempt = 1
+        if has_jobs and not args.force:
+            covered = {p for j in state["jobs"] for p in j["pages"]}
+            groups = {s: [p for p in pg if p not in covered] for s, pg in groups.items()}
+            if not any(groups.values()):
+                log.error("%s: every selected page already has a batch job (%d job(s)). Use "
+                          "`status`/`collect`/`retry`, or --force to submit them again (NEW paid jobs).",
+                          pdf.name, len(state["jobs"]))
+                skipped += 1
+                continue
+            log.warning("%s: resuming an earlier submit: pages that already have jobs are skipped",
+                        pdf.name)
+        elif has_jobs:   # --force: keep the old job ids, add new jobs as a later attempt
+            attempt = max(j["attempt"] for j in state["jobs"]) + 1
+            log.warning("--force: adding NEW paid jobs as attempt %d; existing jobs are kept", attempt)
         cfgs = {s: style_cfg(args, s) for s in groups if groups[s]}
         for s, pg in groups.items():
             if pg:
@@ -377,15 +417,26 @@ def cmd_submit(args, client_factory=make_client) -> None:
         if args.dry_run:
             continue
         work.mkdir(parents=True, exist_ok=True)
-        state = {"pdf": str(pdf.resolve()), "total_pages": total,
-                 "created": datetime.now().isoformat(timespec="seconds"), "jobs": []}
-        save_json(work / "state.json", state)
+        if not has_jobs:
+            # Not written to disk until the first job exists (submit_group saves it), so a failure
+            # before that leaves nothing behind that could block a re-run.
+            state = {"pdf": str(pdf.resolve()), "total_pages": total,
+                     "created": datetime.now().isoformat(timespec="seconds"), "jobs": []}
+        before = len(state["jobs"])
         client = client or client_factory()
         for s, pg in groups.items():
             if pg:
-                submit_group(client, pdf, work, state, pg, s, cfgs[s], 1, args)
-    if not args.dry_run:
-        log.info("Submitted. Check with: python gemini_urdu_batch.py status <pdf or folder> [--wait]")
+                submit_group(client, pdf, work, state, pg, s, cfgs[s], attempt, args)
+        created += len(state["jobs"]) - before
+    if args.dry_run:
+        return
+    if created:
+        log.info("Submitted %d job(s). Check with: python gemini_urdu_batch.py status <pdf or folder> [--wait]",
+                 created)
+    else:
+        log.warning("No new jobs were created.")
+        if skipped:
+            raise SystemExit(1)
 
 
 def summarize_pages(pages: list[int]) -> str:
@@ -404,8 +455,8 @@ def summarize_pages(pages: list[int]) -> str:
 def needs_retry(entry: dict | None, min_conf: int) -> bool:
     if not entry or not entry.get("ok"):
         return True
-    d = entry["data"]
-    return d.get("confidence", 0) <= min_conf or not d.get("blocks")
+    # A page with no blocks is fine if the model was confident it is blank (cover, blank verso).
+    return entry["data"].get("confidence", 0) <= min_conf
 
 
 def cmd_retry(args, client_factory=make_client) -> None:
@@ -508,6 +559,8 @@ def parse_model_json(text: str) -> dict:
 def parse_result_line(line: str) -> dict:
     """One line of a batch result file -> {key, ok, error, data, finish, usage, raw}."""
     obj = json.loads(line)
+    if not isinstance(obj, dict) or not re.fullmatch(r"p\d+", str(obj.get("key"))):
+        raise ValueError(f"result line has no valid page key: {line[:120]!r}")
     rec = {"key": obj.get("key"), "ok": False, "error": None, "data": None, "finish": None,
            "usage": {}, "raw": None}
     if obj.get("error"):
@@ -561,11 +614,17 @@ def collect_job(client, work: Path, job: dict, store: dict) -> None:
     text = content.decode("utf-8") if isinstance(content, bytes) else str(content)
     (work / f"results-{job['display_name']}.jsonl").write_text(text, encoding="utf-8")
     n_ok = n_bad = 0
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
-        rec = parse_result_line(line)
-        merge_result(store, job, rec, work)
+        try:
+            rec = parse_result_line(line)
+            merge_result(store, job, rec, work)
+        except Exception as exc:   # one unreadable line must not block the rest of the job
+            log.error("  result line %d is unreadable (%r); skipped. The page will show as missing "
+                      "and `retry` will pick it up.", lineno, exc)
+            n_bad += 1
+            continue
         n_ok += rec["ok"]
         n_bad += not rec["ok"]
         if not rec["ok"]:
@@ -671,15 +730,19 @@ def cmd_collect(args, client_factory=make_client) -> None:
         save_json(work / "state.json", state)
         save_json(work / "pages.json", store)
         stem, total = work.name[:-len(".gemini")], state["total_pages"]
+        if not store:
+            log.warning("%s: no results collected yet; no output files written (run `status`)", stem)
+            continue
         out = work.parent
-        save_json(out / f"{stem}.ocr.json", ocr_pages(store, total, args.keep_furniture))
-        md = out / f"{stem}.en.md"
+        base = f"{stem}.gemini"   # never the local pipeline's <stem>.ocr.json / <stem>.en.md
+        save_json(out / f"{base}.ocr.json", ocr_pages(store, total, args.keep_furniture))
+        md = out / f"{base}.en.md"
         md.write_text(render_markdown(store, total, Path(state["pdf"]).name, args.keep_furniture),
                       encoding="utf-8")
-        flagged = write_review(out / f"{stem}.review.csv", store, total, args.min_confidence)
+        flagged = write_review(out / f"{base}.review.csv", store, total, args.min_confidence)
         done = sum(1 for e in store.values() if e.get("ok"))
         log.info("%s: %d/%d pages ok; %d flagged for review. Wrote %s.ocr.json, %s.en.md, %s.review.csv",
-                 stem, done, total, flagged, stem, stem, stem)
+                 stem, done, total, flagged, base, base, base)
         if flagged:
             log.info("Re-run weak pages on a stronger model: python gemini_urdu_batch.py retry %s", stem)
         if args.to_pdf:

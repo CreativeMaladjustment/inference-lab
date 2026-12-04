@@ -145,3 +145,17 @@ def test_cli_translate_flag(tmp_path, monkeypatch):
     glossed = [r for r in rows[1:] if r[2]]
     assert len(glossed) == 2                        # only the top 2 words translated
     assert (out / "word_translations.json").exists()
+
+
+def test_diacritic_latin_words_stay_whole():
+    assert [w.lower() for w in w._WORD.findall("Urdū Sa'insī")] == ["urdū", "sa'insī"]
+
+
+def test_find_inputs_source_selection(tmp_path):
+    for n in ("a.ocr.json", "a.gemini.ocr.json", "b.ocr.json"):
+        (tmp_path / n).write_text("[]")
+    names = lambda src: sorted(f.name for f in w.find_inputs([tmp_path], src))
+    assert names("auto") == ["a.gemini.ocr.json", "b.ocr.json"]
+    assert names("local") == ["a.ocr.json", "b.ocr.json"]
+    assert names("gemini") == ["a.gemini.ocr.json"]
+    assert len(names("all")) == 3

@@ -62,7 +62,7 @@ Try a single file with `--first-page 1 --last-page 3` first.
 | `--max-input-tokens` | 256 | Truncation limit per chunk |
 | `--fp16` | off | Half-precision model (less RAM, may be less stable on MPS) |
 | `--to-pdf` | off | Also render `<pdf name>.en.pdf` from the Markdown (each source page starts a new PDF page) |
-| `--save-ocr` | off | Cache OCR as `<pdf name>.ocr.json`; reused on re-run (OCR is the slow step) |
+| `--save-ocr` | off | Cache OCR as `<pdf name>.ocr.json` (+ `.ocr.meta.json`); reused on re-run only if the PDF, first page and page count still match, otherwise OCR runs again |
 
 The script sets `TORCH_DEVICE=mps` and `PYTORCH_ENABLE_MPS_FALLBACK=1` before importing Surya, and places NLLB on `mps`; it falls back to CPU with a warning if MPS is unavailable.
 
@@ -90,7 +90,7 @@ python gemini_urdu_batch.py retry book.pdf && python gemini_urdu_batch.py collec
 ```
 Defaults: Naskh pages `gemini-3.8-flash` (thinking `low`, resolution `high`); Nastaliq pages `gemini-4-neon` (thinking `high`, resolution `ultra_high`); retries `gemini-4-carbon`. Change with `--naskh-model/--nastaliq-model`, `--*-thinking`, `--*-resolution`. Thinking tokens are billed as output; unsupported thinking levels (e.g. `minimal` on `gemini-3.8-flash`) are rejected before anything is submitted. Pages are PDF page numbers; `--nastaliq-pages 41-76,80` marks style (unlisted pages are Naskh).
 
-Outputs next to the PDF (or in `--output-dir`): `<name>.en.md` (same `## Page N of ...` / `---` layout as the local pipeline), `<name>.ocr.json` (Urdu text per page, same shape as the local cache, so `word_stats.py` works on it), `<name>.review.csv` (per page: model, self-rated confidence 1-5, style the model saw, finish reason, token counts, `needs_review`), and a `<name>.gemini/` work folder holding job ids and raw results (a job is never lost, and `submit` refuses to create paid jobs twice unless `--force`). A `gemini_urdu-<timestamp>.log` is written for troubleshooting.
+Outputs next to the PDF (or in `--output-dir`): `<name>.gemini.en.md` (same `## Page N of ...` / `---` layout as the local pipeline), `<name>.gemini.ocr.json` (Urdu text per page, same shape as the local cache, so `word_stats.py` works on it), `<name>.gemini.review.csv`, `<name>.gemini.en.pdf` with `--to-pdf`; the `.gemini.` names keep it from overwriting local-pipeline files (per page: model, self-rated confidence 1-5, style the model saw, finish reason, token counts, `needs_review`), and a `<name>.gemini/` work folder holding job ids and raw results (a job is never lost; re-running `submit` only submits pages not already covered, and exits with an error if there is nothing new; `--force` adds a fresh attempt while keeping old jobs; unreadable result lines are skipped and logged, not fatal). A `gemini_urdu-<timestamp>.log` is written for troubleshooting.
 
 Notes: paid-tier data is not used to improve Google's products (per Google's pricing page). The model's transcription is a machine reading, not ground truth: check `review.csv` and spot-check pages. Prices and model names were read from Google's docs on 2026-12-04 and change; check <https://ai.google.dev/gemini-api/docs/pricing> before a large run. Tests use a fake client (no key, no network); the script has not been run against the real API by its author.
 
@@ -98,6 +98,7 @@ Notes: paid-tier data is not used to improve Google's products (per Google's pri
 `word_stats.py` counts words in the Urdu OCR text (`*.ocr.json`, written by `--save-ocr`), standard library only, runs in seconds:
 ```bash
 python word_stats.py ~/temp/pdfs-to-process
+# --source auto|local|gemini|all: when a book has both local and Gemini OCR, auto uses the Gemini one only (no double counting)
 python word_stats.py ~/temp/pdfs-to-process --search سائنس --context 6    # look a word up
 ```
 Writes to `<folder>/word_stats/`: `word_frequencies.csv` (rank, word, total, a count column per book, pages used on), `concordance.csv` (every occurrence with book, PDF page, paragraph and surrounding words, target in `**bold**`), and `summary.txt`. CSVs have a BOM so Excel/Numbers open Urdu correctly. Spelling variants are unified before counting (Arabic vs Urdu yeh/kaf/heh, vowel marks, tatweel, zero-width joiners); numerals and punctuation are ignored (`--keep-numbers` to count numerals). `--translate` adds an `english_gloss_machine` column (and `= gloss` in the summary) for the `--translate-top N` (default 300) most frequent words, using the same NLLB model; glosses are cached in `word_translations.json`, which you can hand-edit and re-run. These are single-word machine translations without context, so treat them as hints: they are unreliable for Arabic words, ambiguous words and OCR garbage. Counts are of OCR text, so OCR misreadings show up as rare spurious words. Page numbers are PDF pages, matching the `## Page N` headings in the `.md`.

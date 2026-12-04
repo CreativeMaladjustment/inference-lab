@@ -57,19 +57,77 @@ class Chunk:
 
 
 # ----------------------------------------------------------------- 1. PDF + OCR
-def pdf_to_images(pdf_path: Path, dpi: int, first: int | None, last: int | None):
-    return convert_from_path(str(pdf_path), dpi=dpi, first_page=first, last_page=last, fmt="png")
+def _render_pdfium(pdf_path: Path, first: int, last: int, dpi: int):
+    """Render pages first..last (1-based) with pdfium, for pages poppler cannot supply."""
+    try:
+        import pypdfium2
+    except ImportError as exc:
+        raise RuntimeError(f"poppler could not render pages {first}-{last} of {pdf_path.name} and "
+                           "pypdfium2 is not installed for the fallback") from exc
+    doc = pypdfium2.PdfDocument(str(pdf_path))
+    try:
+        if last > len(doc):
+            raise RuntimeError(f"{pdf_path.name}: page {last} requested but pdfium sees only {len(doc)}")
+        return [doc[i - 1].render(scale=dpi / 72).to_pil().convert("RGB") for i in range(first, last + 1)]
+    finally:
+        doc.close()
+
+
+def render_pages(pdf_path: Path, first: int, last: int, dpi: int):
+    imgs = convert_from_path(str(pdf_path), dpi=dpi, first_page=first, last_page=last, fmt="png")
+    if len(imgs) < last - first + 1:
+        print(f"WARNING: poppler rendered {len(imgs)} of pages {first}-{last}; using pdfium instead",
+              file=sys.stderr)
+        imgs = _render_pdfium(pdf_path, first, last, dpi)
+    return imgs
+
+
+class LazyPages:
+    """Page images rendered on demand, a slice at a time, so memory stays flat for big PDFs."""
+
+    def __init__(self, pdf_path: Path, dpi: int, first: int, last: int):
+        self.pdf_path, self.dpi, self.first, self.n = pdf_path, dpi, first, last - first + 1
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, idx):
+        start, stop, _ = idx.indices(self.n)
+        return render_pages(self.pdf_path, self.first + start, self.first + stop - 1, self.dpi) \
+            if stop > start else []
+
+
+def pdf_to_images(pdf_path: Path, dpi: int, first: int | None, last: int | None, total: int | None = None):
+    """Pages to OCR. With a known page count they are rendered lazily (a few at a time)."""
+    if total is None:
+        return convert_from_path(str(pdf_path), dpi=dpi, first_page=first, last_page=last, fmt="png")
+    return LazyPages(pdf_path, dpi, first or 1, min(last, total) if last else total)
 
 
 def pdf_page_count(pdf_path: Path) -> int | None:
-    """Total pages in the PDF as reported by poppler's pdfinfo, or None if unreadable."""
+    """Total pages: the larger of poppler's and pdfium's count (a PDF once showed 8 pages in
+    poppler but 76 in Preview), or None if neither can read the file."""
     from pdf2image import pdfinfo_from_path
 
+    counts = {}
     try:
-        return int(pdfinfo_from_path(str(pdf_path))["Pages"])
+        counts["poppler"] = int(pdfinfo_from_path(str(pdf_path))["Pages"])
     except Exception as exc:  # corrupt/encrypted PDF etc.; rendering will report the real error
-        print(f"Could not read page count: {exc!r}", file=sys.stderr)
+        print(f"Could not read page count with poppler: {exc!r}", file=sys.stderr)
+    try:
+        import pypdfium2
+
+        doc = pypdfium2.PdfDocument(str(pdf_path))
+        counts["pdfium"] = len(doc)
+        doc.close()
+    except Exception:  # pypdfium2 missing or unreadable file: not an error on its own
+        pass
+    if not counts:
         return None
+    if len(set(counts.values())) > 1:
+        print(f"WARNING: page counts disagree for {pdf_path.name}: {counts}; using the larger. "
+              "If pages are missing, re-save the PDF (Preview > File > Export as PDF).", file=sys.stderr)
+    return max(counts.values())
 
 
 def load_ocr():
@@ -372,26 +430,52 @@ def output_path_for(pdf: Path, a) -> Path:
     return folder / f"{pdf.stem}.en.md"  # book.pdf -> book.en.md
 
 
+def ocr_meta_path(cache: Path) -> Path:
+    return cache.with_name(cache.name[:-len(".json")] + ".meta.json")   # X.ocr.json -> X.ocr.meta.json
+
+
+def load_ocr_cache(cache: Path, pdf: Path, first: int, expected: int | None):
+    """Cached OCR pages, or None (with the reason printed) if the cache doesn't match this run."""
+    pages = json.loads(cache.read_text(encoding="utf-8"))
+    meta_path = ocr_meta_path(cache)
+    problems = []
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("pdf_size") != pdf.stat().st_size:
+            problems.append("the PDF has changed since the cache was written")
+        if meta.get("first_page") != first:
+            problems.append(f"it starts at page {meta.get('first_page')}, this run starts at {first}")
+    if expected is not None and len(pages) != expected:
+        problems.append(f"it has {len(pages)} pages, this run needs {expected}")
+    if problems:
+        print(f"Ignoring OCR cache {cache.name} ({'; '.join(problems)}); running OCR again.")
+        return None
+    return pages
+
+
 def process_pdf(pdf: Path, out: Path, a, translator) -> None:
     cache = out.with_name(f"{pdf.stem}.ocr.json") if a.save_ocr else None
-    if cache and cache.exists():
-        pages = json.loads(cache.read_text(encoding="utf-8"))
+    total = pdf_page_count(pdf)
+    first = a.first_page or 1
+    last = min(a.last_page, total) if (a.last_page and total) else total
+    expected = (last - first + 1) if last else None
+    pages = load_ocr_cache(cache, pdf, first, expected) if cache and cache.exists() else None
+    if pages is not None:
         print(f"Loaded cached OCR: {len(pages)} pages")
     else:
-        total = pdf_page_count(pdf)
-        first = a.first_page or 1
-        last = min(a.last_page, total) if (a.last_page and total) else total
-        expected = (last - first + 1) if last else None
         print(f"PDF has {total if total is not None else 'an unknown number of'} pages"
               + (f"; processing pages {first}-{last}" if (a.first_page or a.last_page) and last else ""))
-        images = pdf_to_images(pdf, a.dpi, a.first_page, a.last_page)
-        print(f"Rendered {len(images)} pages at {a.dpi} DPI")
+        images = pdf_to_images(pdf, a.dpi, a.first_page, a.last_page, total)
+        print(f"{len(images)} pages to OCR at {a.dpi} DPI (rendered a few at a time)")
         if expected is not None and len(images) != expected:
             print(f"WARNING: expected {expected} pages but rendered {len(images)}", file=sys.stderr)
         pages = ocr_pdf(images, a.ocr_batch, a.first_page or 1)
         del images
         if cache:
             cache.write_text(json.dumps(pages, ensure_ascii=False, indent=1), encoding="utf-8")
+            ocr_meta_path(cache).write_text(json.dumps(
+                {"pdf_size": pdf.stat().st_size, "first_page": first, "last_page": last,
+                 "pages": len(pages)}), encoding="utf-8")
 
     chunks = build_chunks(pages, a.chunk_size)
     print(f"{len(chunks)} chunks from {len(pages)} pages")

@@ -34,7 +34,8 @@ _STRIP = re.compile(
 # letter and is deliberately NOT merged.)
 _FOLD = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ه": "ہ"})
 _MARKS = "ؐ-ًؚ-ٰٟۖ-ۭـ‌‍"
-_LATIN_WORD = r"[A-Za-z]+(?:['’][A-Za-z]+)*"
+_LATIN = "A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF\u0300-\u036F"  # incl. Urdū, Sa'insī
+_LATIN_WORD = rf"[{_LATIN}]+(?:['’][{_LATIN}]+)*"
 _WORD = re.compile(rf"{_LATIN_WORD}|(?:[^\W\d_]|[{_MARKS}])+")
 _WORD_NUM = re.compile(rf"{_LATIN_WORD}|(?:[^\W_]|[{_MARKS}])+")  # --keep-numbers
 _ARABIC = re.compile("[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]")
@@ -88,12 +89,25 @@ def book_name(path: Path) -> str:
     return name[: -len(".ocr.json")] if name.endswith(".ocr.json") else path.stem
 
 
-def find_inputs(paths: list[Path]) -> list[Path]:
+def find_inputs(paths: list[Path], source: str = "auto") -> list[Path]:
+    """OCR JSON files. In a folder, `source` picks local (X.ocr.json) or Gemini (X.gemini.ocr.json)
+    output; auto prefers the Gemini file when both exist for a book so it is not counted twice."""
     found: list[Path] = []
     for p in paths:
         p = p.expanduser()
         if p.is_dir():
-            found += sorted(p.glob("*.ocr.json"))
+            allf = sorted(p.glob("*.ocr.json"))
+            gem = [f for f in allf if f.name.endswith(".gemini.ocr.json")]
+            loc = [f for f in allf if f not in gem]
+            if source == "local":
+                found += loc
+            elif source == "gemini":
+                found += gem
+            elif source == "all":
+                found += allf
+            else:
+                have = {f.name[:-len(".gemini.ocr.json")] for f in gem}
+                found += gem + [f for f in loc if f.name[:-len(".ocr.json")] not in have]
         elif p.is_file():
             found.append(p)
         else:
@@ -234,6 +248,8 @@ def parse_args(argv=None):
     ap.add_argument("--output-dir", type=Path, help="Default: <first input folder>/word_stats")
     ap.add_argument("--context", type=int, default=8, help="Words of context either side (default 8)")
     ap.add_argument("--min-count", type=int, default=1, help="Hide words used fewer times in the frequency CSV")
+    ap.add_argument("--source", choices=["auto", "local", "gemini", "all"], default="auto",
+                    help="Which OCR files in a folder: auto prefers Gemini over local per book (default)")
     ap.add_argument("--keep-numbers", action="store_true", help="Count numerals as words")
     ap.add_argument("--translate", action="store_true",
                     help="Add an English gloss (NLLB, single-word, machine-made) for the most frequent words")
@@ -247,7 +263,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     a = parse_args(argv)
-    files = find_inputs(a.inputs)
+    files = find_inputs(a.inputs, a.source)
     books = {}
     for f in files:
         name = book_name(f)
